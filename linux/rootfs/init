@@ -1,0 +1,50 @@
+#!/bin/sh
+export PATH=/sbin:/usr/sbin:/bin:/usr/bin
+/bin/busybox --install -s /bin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /run
+exec </dev/console >/dev/console 2>&1
+umask 077
+echo "Router | $(uname -srmo)"
+while read -r module; do insmod "$module" || echo "module failed $module"; done </etc/modules
+syslogd -O /var/log/system.log -s 512 -b 2
+dmesg -n 3
+# The kernel and dnsmasq each have one reader.
+cat /proc/kmsg | while read -r line; do
+ case "$line" in
+ *"FLOW "*|*"REPLY "*|*"HOLD "*|*"DENY "*) echo "@activity $line";;
+ *) echo "@system $line";;
+ esac
+done &
+stty -echo
+# Keep one duplex handle. Snapshots go out, network configuration comes in.
+if grep -qw telemetry /proc/cmdline; then
+ for port in /dev/vport*p1; do
+  if test -c "$port"; then exec 3<>"$port"; break; fi
+ done
+fi
+if /sbin/start-router; then
+ if grep -qw telemetry /proc/cmdline; then
+  /sbin/snapshot &
+ fi
+ echo "ROUTER READY"
+else
+ echo "BOOT FAILED"
+fi
+set -f
+while read -r cmd; do
+ test "$cmd" != P || cmd='request policy reload'
+ case "$cmd" in
+  request\ *)
+   set -- $cmd
+   shift
+   router "$@"
+   echo "@done $?"
+   ;;
+  router|router\ *) set -- $cmd; shift; router "$@" || echo "Command failed";;
+  *) echo "Try router help";;
+ esac
+done
+sleep 999999

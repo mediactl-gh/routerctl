@@ -1,0 +1,12 @@
+#!/bin/sh
+set -efu
+echo "@$1"
+read -rt 10 digest
+while read -rt 10 line; do
+    test "$line" != . || break
+    echo "$line"
+done >incoming
+test "$line" = . && test "$(sha256sum incoming | cut -d' ' -f1)" = "$digest" || {
+    echo "Incomplete $1 transfer"
+    exit 1
+}

@@ -1,0 +1,94 @@
+{
+  "linux-virt": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/linux-virt-6.18.67-r0.apk",
+    "0cb991ccc49ce548ac103f579679dd2ca3456fcfed511152fd6f7f2274a48bbd"
+  ],
+  "busybox": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/busybox-1.37.0-r31.apk",
+    "9bb7137e44588e72c42c8e2d013b940b0a6148fad06f17d1b22c5069ec689db4"
+  ],
+  "musl": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/musl-1.2.5-r24.apk",
+    "d7043c549029c98d438e9bc94213b006e5c88540eb58d1f5b0f0d1d56dbf9c98"
+  ],
+  "python3": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/python3-3.12.16-r0.apk",
+    "a4ea335bd189fca31e002e63cb2b9a11679b302934d4c326aa0433948fb65af9"
+  ],
+  "dnsmasq": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/dnsmasq-2.91-r1.apk",
+    "ee0643977bc4db3ca618d3bca6ec31d1cecd28b3fc911f5cc9f2f434c299d83a"
+  ],
+  "conntrack-tools": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/conntrack-tools-1.4.8-r0.apk",
+    "d3cd26aa1bf6be87440f479ac0254d0f270800c0dd88254a7e0b63b5cda0a9ca"
+  ],
+  "libmnl": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/libmnl-1.0.5-r2.apk",
+    "e4d193a3cb4a44defd722292edde361e941b891ed93fcea94bbcf13b0972c5bb"
+  ],
+  "libnetfilter_conntrack": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/libnetfilter_conntrack-1.1.0-r0.apk",
+    "0699a38cbd83c73cc2030557ebabe6bd3efd3f8fd0d57a8047082b4c229b3ccc"
+  ],
+  "libnfnetlink": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/libnfnetlink-1.0.2-r3.apk",
+    "5f0afac2b8851a2d9c644163fbc733c638234f1c279455cdfd7ac184fd323bbd"
+  ],
+  "libnetfilter_cthelper": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/libnetfilter_cthelper-1.0.1-r2.apk",
+    "3e03333b4a4f6fbf8e145813cafc69956536ba92c3b8c380f79f477dad795b9e"
+  ],
+  "libnetfilter_cttimeout": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/libnetfilter_cttimeout-1.0.1-r2.apk",
+    "19636ebfc6e556b4d1b336db2e6c063134c4e38fa0091fdc3dcd8a3ac17f39a2"
+  ],
+  "libnetfilter_queue": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/libnetfilter_queue-1.0.5-r2.apk",
+    "3d53394a8966ef3d1c7677ba6388e1dd2fab2c84df3e2727492898093950ac69"
+  ],
+  "nftables": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/nftables-1.1.5-r2.apk",
+    "4c1dc50e0d15620c41a514f63d7630f61b1e24beea5de7d96525b9631fa56cbc"
+  ],
+  "gmp": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/gmp-6.3.0-r4.apk",
+    "dc1b69ae15ad58a9f933b750fd4463defc32f7467f1ce9b57d80f893a6635377"
+  ],
+  "jansson": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/jansson-2.14.1-r0.apk",
+    "3f2782a46b59b8ecfb8a15750026be0097b414c9e788074020a6c698e3b74b90"
+  ],
+  "libnftnl": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/libnftnl-1.3.0-r0.apk",
+    "4d993ea759533e96474ff351ebdd5c831dce6032b0f6a4e4787f72080b47faa6"
+  ],
+  "readline": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/readline-8.3.1-r0.apk",
+    "70d288a6c3d8daf19b10fb220120d2ebd6f154011c96ca5bc84923b658cb21f7"
+  ],
+  "libncursesw": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/libncursesw-6.5_p20251123-r0.apk",
+    "7fe332c8af8b97579e89df56466f83f4abda5040a18e1842c07d684320bbef4b"
+  ],
+  "iproute2-minimal": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/iproute2-minimal-6.17.0-r0.apk",
+    "cb59fda34bb6683b09cf510985d0d00aebfb78e00c5fd872fa4cd7095175a4a9"
+  ],
+  "libcap2": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/libcap2-2.78-r0.apk",
+    "b92145d3ceaf2ba81106241e2939eafc7aacb9c32590e4b1be37171fd2f61112"
+  ],
+  "libelf": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/libelf-0.194-r0.apk",
+    "a92cb7309a0096234fbdd4e19a499e56337d9bb1fe18eb9d5ef6a89a4b46dbc6"
+  ],
+  "zlib": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/zlib-1.4-r0.apk",
+    "c9bc3c75104ffba5785277b38eb83bf90ea83539e3bb26c617864fb78dcb4462"
+  ],
+  "zstd-libs": [
+    "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/zstd-libs-1.6.0-r1.apk",
+    "621c9247644e398fd3d32bba10fbf68c18f05b7941f1d055c4d48311fbfa9673"
+  ]
+}

@@ -1,0 +1,130 @@
+#!/usr/bin/python3.12
+"""Private upstream for the profile dnsmasq listeners. One mapping per list digest."""
+import os
+import selectors
+import socket
+import sys
+import threading
+
+from dnsmasq import match, open_index
+
+MAIN = ('127.0.0.1', 53)
+SLOTS = threading.BoundedSemaphore(48)
+
+
+def question(packet):
+    # Only dnsmasq can reach this loopback listener. It sends one uncompressed question.
+    if len(packet) < 17 or packet[2] & 0xf8 or packet[4:6] != b'\x00\x01':
+        raise ValueError
+    labels = []
+    i = 12
+    while i < len(packet):
+        n = packet[i]
+        i += 1
+        if n == 0:
+            if i+4 > len(packet) or i > 267:
+                raise ValueError
+            return b'.'.join(labels), i+4
+        label = packet[i:i+n]
+        if n > 63 or len(label) != n or b'.' in label:
+            raise ValueError
+        labels.append(label)
+        i += n
+    raise ValueError
+
+
+def error(packet, end, code):
+    return (packet[:2] + bytes((0x80 | (packet[2] & 1), 0x80 | code))
+            + packet[4:6] + bytes(6) + packet[12:end])
+
+
+def read_message(stream):
+    size = int.from_bytes(stream.read(2), 'big')
+    packet = stream.read(size)
+    if not size or len(packet) != size:
+        raise EOFError
+    return packet
+
+
+def frame(packet):
+    return len(packet).to_bytes(2, 'big') + packet
+
+
+def answer(packet, indexes, kind):
+    name, end = question(packet)
+    if match(indexes, name):
+        return error(packet, end, 3)
+    try:
+        with socket.socket(socket.AF_INET, kind) as upstream:
+            upstream.settimeout(5)
+            upstream.connect(MAIN)
+            if kind == socket.SOCK_DGRAM:
+                upstream.send(packet)
+                reply = upstream.recv(65535)
+            else:
+                upstream.sendall(frame(packet))
+                with upstream.makefile('rb') as stream:
+                    reply = read_message(stream)
+            if len(reply) >= 12 and reply[:2] == packet[:2]:
+                return reply
+    except (OSError, EOFError):
+        pass
+    return error(packet, end, 2)
+
+
+def serve(sock, indexes, client, data):
+    try:
+        if data is not None:
+            sock.sendto(answer(data, indexes, socket.SOCK_DGRAM), client)
+        else:
+            with client:
+                client.settimeout(8)
+                with client.makefile('rb') as stream:
+                    while True:
+                        packet = read_message(stream)
+                        client.sendall(frame(answer(packet, indexes, socket.SOCK_STREAM)))
+    except (EOFError, OSError, ValueError):
+        pass
+    finally:
+        SLOTS.release()
+
+
+def main(directory):
+    selector = selectors.DefaultSelector()
+    shared = {}
+    with open(directory+'/links') as links:
+        for line in links:
+            port, *digests = line.split()
+            indexes = {}
+            for digest in digests:
+                if digest not in shared:
+                    shared[digest] = open_index(directory+'/'+digest+'.idx')
+                indexes[digest] = shared[digest]
+            for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+                listener = socket.socket(socket.AF_INET, kind)
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listener.bind(('127.0.0.1', int(port)))
+                if kind == socket.SOCK_STREAM:
+                    listener.listen(32)
+                selector.register(listener, selectors.EVENT_READ, indexes)
+    ready = open(directory+'/resolver.ready', 'w')
+    os.setgroups([])
+    os.setgid(65534)
+    os.setuid(65534)
+    with ready:
+        ready.write('ready\n')
+    while True:
+        for key, _ in selector.select():
+            sock = key.fileobj
+            if sock.type == socket.SOCK_DGRAM:
+                data, client = sock.recvfrom(65535)
+            else:
+                client, _ = sock.accept()
+                data = None
+            if SLOTS.acquire(False):
+                threading.Thread(target=serve, args=(sock, key.data, client, data), daemon=True).start()
+            elif data is None:
+                client.close()
+
+
+main(sys.argv[1])

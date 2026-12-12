@@ -1,0 +1,6 @@
+.out/
+/linux/.cache/
+.config/
+dist/
+__pycache__/
+*.pyc

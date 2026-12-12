@@ -1,0 +1,199 @@
+#!/bin/sh
+# Prepare the next DNS listeners before switching the firewall in one transaction.
+set -eu
+set -f
+mkdir -p /run/policy
+cd /run/policy
+receive-config policy <&3
+
+old=
+if test -s active; then read -r old <active; fi
+# A single change to manual domains leaves the listener and nft rules intact.
+# Compare the entire policy, including schedules, list hashes and listener order.
+if test -n "$old" && test -f "$old/policy" &&
+   { ! test -s "$old/links" || { read -r resolver <"$old/resolver.pid" && kill -0 "$resolver" 2>/dev/null; }; }; then
+    : >blocks.new
+    changed=$(awk -v port="$old" '
+        FILENAME != "incoming" { previous[FNR]=$0; count=FNR; next }
+        {
+            if ($0 != previous[FNR]) {
+                n=split(previous[FNR], before)
+                if (++changes > 1 || NF < 4 || n < 4) exit
+                for (i=1; i<=3 || $i ~ /^[+=]/ || before[i] ~ /^[+=]/; i++)
+                    if ($i != before[i]) exit
+                target=port
+                for (; i<=NF; i++) print "server=/" $i "/" >"blocks.new"
+            }
+            if (NF >= 4) port++
+            if (FNR == count) complete=1
+        }
+        END { if (complete && FNR == count && changes == 1) print target }
+    ' "$old/policy" incoming)
+    if test -n "$changed" && read -r pid <"$old/$changed.pid" && kill -0 "$pid" 2>/dev/null; then
+        read -r mode <"$old/$changed.mode"
+        profile-servers "$changed" "$mode" blocks.new
+        if kill -HUP "$pid"; then
+            mv blocks.new "$old/$changed.blocks"
+            mv incoming "$old/policy"
+            echo "Policy applied"
+            exit 0
+        fi
+        profile-servers "$changed" "$mode" "$old/$changed.blocks"
+    fi
+fi
+
+cat >base <<'EOF'
+add chain ip router profiles { type nat hook prerouting priority dstnat; }
+insert rule ip router input iifname "lan0" ct status dnat meta l4proto { tcp, udp } th dport 5300-5463 accept
+add table netdev hours
+add chain netdev hours upstream { type filter hook ingress device "lan0" priority 0; }
+add chain netdev hours downstream { type filter hook egress device "lan0" priority 0; }
+EOF
+next=5300
+if test "$old" = 5300; then next=5400; fi
+mkdir -p "$next"
+reuse=
+stop_dns(){
+    test -n "$1" || return 0
+    set +f
+    for pidfile in "$1"/*.pid; do
+        if test -s "$pidfile" && read -r pid <"$pidfile"; then
+            if test "$pid" != "$reuse"; then kill "$pid" 2>/dev/null || true; fi
+        fi
+    done
+    rm -f "$1"/*.pid "$1"/*.idx "$1/resolver.ready" "$1/index.gz"
+    set -f
+}
+trap 'stop_dns "$next"' EXIT
+# List groups are numbered independently of the rotating dnsmasq ports.
+# Only replace the Python resolver when its ordered index assignments change.
+awk '$4 ~ /^\+/ { for (i=4; i<=NF && $i ~ /^[+=]/; i++) printf "%s ", $i; print "" }' incoming >"$next/groups"
+baseport=15300
+if test -n "$old" && test -s "$old/resolver.pid"; then
+    read -r baseport <"$old/baseport"
+    if cmp -s "$old/groups" "$next/groups" && test -s "$old/resolver.ready" &&
+       read -r resolver <"$old/resolver.pid" && kill -0 "$resolver" 2>/dev/null; then
+        reuse=$resolver
+    else
+        if test "$baseport" = 15300; then baseport=15400; else baseport=15300; fi
+    fi
+fi
+echo "$baseport" >"$next/baseport"
+: >"$next/links"
+sed '/^servers-file=/d' /etc/dns.conf >"$next/direct.conf"
+rules=$next/rules
+cat >"$rules" <<'EOF'
+flush chain ip router profiles
+flush chain netdev hours upstream
+flush chain netdev hours downstream
+add rule netdev hours upstream ip daddr 255.255.255.255 udp sport 68 udp dport 67 accept
+EOF
+hours(){
+    echo "add rule netdev hours upstream ether saddr { $macs } ip daddr != 10.73.0.1 $1 counter drop" >>"$rules"
+    echo "add rule netdev hours downstream ether daddr { $macs } ip saddr != 10.73.0.1 $1 counter drop" >>"$rules"
+}
+port=$next
+while read -r macs start end domains; do
+    if test "$start" != -; then
+        if test "$start" \< "$end"; then
+            hours "meta hour >= \"$start\" meta hour < \"$end\""
+        else
+            hours "meta hour >= \"$start\""
+            if test "$end" != 00:00; then hours "meta hour < \"$end\""; fi
+        fi
+    fi
+    test -n "$domains" || continue
+    conf=$next/$port.conf
+    group=
+    mode=direct
+    baseconf=$next/direct.conf
+    : >"$next/$port.blocks"
+    : >"$conf"
+    for domain in $domains; do
+        case "$domain" in
+            +*)
+                group=${domain#+}
+                mode=linked
+                upstream=$((baseport+group))
+                baseconf=$next/linked.conf
+                # The main DNS listener retains local records and conditional upstreams.
+                sed '/^server=/d; /^servers-file=/d; /^cache-size=/d' /etc/dns.conf >"$baseconf"
+                echo "server=127.0.0.1#$upstream" >>"$conf"
+                echo 'cache-size=0' >>"$conf"
+                printf '%s' "$upstream" >>"$next/links";;
+            =*)
+                digest=${domain#=}
+                index=$next/$digest.idx
+                if ! test -f "$index"; then
+                    if test -n "$old" && test -f "$old/$digest.idx"; then
+                        ln "$old/$digest.idx" "$index"
+                    else
+                        echo "@index $digest"
+                        read -rt 10 size <&3
+                        test "$size" -gt 0
+                        head -c "$size" <&3 >"$next/index.gz"
+                        gzip -dc "$next/index.gz" >"$index"
+                        rm -f "$next/index.gz"
+                        test "$(sha256sum "$index" | cut -d' ' -f1)" = "$digest" || {
+                            echo "Invalid DNS index. Run policy lists update."
+                            exit 1
+                        }
+                    fi
+                fi
+                printf ' %s' "$digest" >>"$next/links";;
+            *) echo "server=/$domain/" >>"$next/$port.blocks";;
+        esac
+    done
+    if test -n "$group"; then echo >>"$next/links"; fi
+    echo "$mode" >"$next/$port.mode"
+    profile-servers "$port" "$mode" "$next/$port.blocks"
+    echo "servers-file=/run/network/profile-$port" >>"$conf"
+    dnsmasq -k -C "$baseconf" --addn-hosts=/run/network/dns --conf-file="$conf" --port="$port" --bind-interfaces \
+        --listen-address=10.73.0.1 --pid-file="/run/policy/$next/$port.pid" \
+        --user=nobody --group=nogroup --log-facility=- 2>&1 < /dev/null |
+        dns-events policy "$group" &
+    echo "add rule ip router profiles iifname \"lan0\" ether saddr { $macs } meta l4proto { tcp, udp } th dport 53 dnat to 10.73.0.1:$port" >>"$rules"
+    port=$((port+1))
+done <incoming
+mv incoming "$next/policy"
+if test -n "$reuse"; then
+    # Either generation can be discarded without killing the shared process.
+    echo "$reuse" >"$next/resolver.pid"
+    echo ready >"$next/resolver.ready"
+elif test -s "$next/links"; then
+    python3.12 -B -S /sbin/list-resolver "$next" < /dev/null 3<&- &
+    resolver=$!
+    echo "$resolver" >"$next/resolver.pid"
+fi
+if test "$port" != "$next"; then
+    timeout=20
+    if test -s "$next/links" && test -z "$reuse"; then timeout=30; fi
+    tries=0
+    while :; do
+        i=$next
+        while test "$i" -lt "$port" && test -s "$next/$i.pid" &&
+              read -r pid <"$next/$i.pid" && kill -0 "$pid" 2>/dev/null; do
+            i=$((i+1))
+        done
+        if test "$i" = "$port"; then
+            if ! test -s "$next/links"; then break; fi
+            kill -0 "$resolver" || { echo "List resolver failed"; exit 1; }
+            if test -s "$next/resolver.ready"; then break; fi
+        fi
+        # Poll ten times in the first second, then once per second.
+        test "$tries" -lt "$((timeout+9))" || { echo "Profile DNS failed to start"; exit 1; }
+        if test "$tries" -lt 10; then sleep 0.1; else sleep 1; fi
+        tries=$((tries+1))
+    done
+fi
+if test -z "$old"; then cat base "$rules" | nft -f -; else nft -f "$rules"; fi
+trap - EXIT
+echo "$next" >active
+if test -n "$old" || test "$1" = reload; then
+    # Forget old DNS redirects when the active listener ports change.
+    for proto in tcp udp; do
+        conntrack -D -s 10.73.0.0/24 -p "$proto" --dport 53 >/dev/null 2>&1 || true
+    done
+fi
+stop_dns "$old"
+echo "Policy applied"

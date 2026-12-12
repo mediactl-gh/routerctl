@@ -1,0 +1,64 @@
+#!/bin/sh
+# Receive host-validated entries over the snapshot channel.
+set -efu
+cd /run/network
+receive-config network <&3
+
+if test "$1" = boot; then
+    sed -n 's/^route //p' incoming >routes
+    while read -r net via gateway; do
+        ip route add "$net" via "$gateway"
+    done <routes
+fi
+
+if test "$1" = boot || test "$1" = nat; then
+    echo 'add chain ip router portmap { type nat hook prerouting priority dstnat; }
+flush chain ip router portmap
+add chain ip router portmap_accept
+flush chain ip router portmap_accept' >nat.new
+    sed -n 's/^nat //p' incoming >ports
+    while read -r proto public target port; do
+        echo "add rule ip router portmap iifname \"eth0\" ip daddr 10.0.2.15 $proto dport $public counter dnat to $target:$port"
+        echo "add rule ip router portmap_accept iifname \"eth0\" oifname \"lan0\" ct status dnat ip daddr $target $proto dport $port accept"
+        echo "add rule ip router portmap_accept iifname \"lan0\" oifname \"eth0\" ct status dnat ct direction reply ip saddr $target $proto sport $port accept"
+    done <ports >>nat.new
+    nft -f nat.new
+    mv nat.new nat
+elif test "$1" = route; then
+    read -r module op net via gateway <incoming
+    ip route "$op" "$net" via "$gateway"
+fi
+
+if test "$1" = boot || test "$1" = firewall; then
+    firewall apply
+fi
+
+for module in dhcp dns servers options; do
+    if test "$1" != boot && test "$1" != "$module"; then continue; fi
+    case "$module" in
+        servers)
+            awk '$1=="servers" {for(i=2;i<=NF;i++) print "server=" $i}' incoming >new
+            if ! test -s new; then cat servers.base >new; fi
+            sed -n 's/^forward /server=/p' incoming >>new;;
+        options)
+            sed -n 's/^options //p' incoming >overrides
+            awk -F, 'FILENAME=="overrides" {used[$1]=1} FILENAME=="overrides" || !($1 in used)' overrides options.base >new;;
+        *) sed -n "s/^$module //p" incoming >new;;
+    esac
+    if test "$module" = dhcp && test -s /run/leases; then
+        awk 'FILENAME == "new" {split($1,a,","); owner[a[2]]=a[1]; next}
+             $3 in owner && tolower($2)!=owner[$3] && $1>systime() {
+                 print $3 " is leased to another device"; exit 1
+             }' new /run/leases
+    fi
+    # dnsmasq rereads these files as nobody on SIGHUP.
+    chmod 644 new
+    cp "$module" old
+    mv new "$module"
+    if test "$1" != boot && ! router dns flush; then
+        mv old "$module"
+        chmod 644 "$module"
+        router dns flush || true
+        exit 1
+    fi
+done

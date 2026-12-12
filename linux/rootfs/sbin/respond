@@ -1,0 +1,412 @@
+#!/usr/bin/python3.12
+"""Static responders for LAN traffic selected by destination and protocol."""
+import base64
+import json
+import os
+import select
+import signal
+import selectors
+import socket
+import struct
+import subprocess
+from http.server import BaseHTTPRequestHandler
+from http.client import HTTPConnection, HTTPException
+from ipaddress import ip_address
+from pathlib import Path
+from threading import BoundedSemaphore, Thread
+
+LINK = 'lan0'
+GATEWAYS = {4: '10.73.0.1', 6: 'fd73::1'}
+ETHERTYPE = {4: 0x0800, 6: 0x86dd}
+TRANSPORTS = {6: 'tcp', 17: 'udp'}
+# The host limits paused exchanges to 16, leaving capacity for static replies.
+SLOTS = BoundedSemaphore(32)
+GROUP_TYPES = (socket.PACKET_BROADCAST, socket.PACKET_MULTICAST)
+HOP_HEADERS = {'connection', 'keep-alive', 'proxy-connection', 'proxy-authorization',
+               'transfer-encoding', 'trailer', 'te', 'upgrade', 'content-length', 'expect'}
+
+
+def pause(bridge, name, peer, fetch):
+    port, token = bridge
+    with socket.create_connection(('10.0.2.2', port), timeout=5) as channel, channel.makefile('rb') as reader:
+        channel.sendall(json.dumps([token, name, *peer[:2]]).encode('ascii') + b'\n')
+        action, result = json.loads(reader.readline(160000))
+        if action == 'pause':
+            channel.sendall(json.dumps(fetch()).encode('ascii') + b'\n')
+            channel.settimeout(None)
+            action, result = json.loads(reader.readline(160000))
+        return result, action == 'static'
+
+
+def static_event(rule, peer, address, protocol, port, host='-'):
+    print(f'@activity RESP STATIC {rule} {peer[0]} {peer[1]} {address} {protocol} {port} {host} -', flush=True)
+
+
+def outgoing_headers(headers):
+    omitted = HOP_HEADERS | {part.strip().lower() for key, value in headers if key.lower() == 'connection'
+                             for part in value.split(',')}
+    return [(key, value) for key, value in headers if key.lower() not in omitted]
+
+
+def burst(stream, limit):
+    data = bytearray()
+    while len(data) <= limit:
+        chunk = stream.recv(min(16384, limit + 1 - len(data)))
+        if not chunk:
+            break
+        data.extend(chunk)
+        stream.settimeout(.25)
+        if not select.select([stream], [], [], .25)[0]:
+            break
+    if len(data) > limit:
+        raise ValueError('Upstream exchange exceeds the response limit')
+    return bytes(data)
+
+
+def tcp_capture(client, address, port):
+    with socket.create_connection((address, port), timeout=3) as upstream:
+        readable, _, _ = select.select([client, upstream], [], [], 3)
+        if client in readable:
+            request = burst(client, 65536)
+            upstream.sendall(request)
+        return base64.b64encode(burst(upstream, 65536)).decode('ascii')
+
+
+def udp_capture(address, port, request):
+    family = socket.AF_INET6 if ':' in address else socket.AF_INET
+    with socket.socket(family, socket.SOCK_DGRAM) as upstream:
+        upstream.settimeout(3)
+        upstream.connect((address, port))
+        upstream.send(request)
+        body = upstream.recv(1233)
+        if len(body) > 1232:
+            raise ValueError('Upstream datagram exceeds the response limit')
+        return base64.b64encode(body).decode('ascii')
+
+
+class HttpRequest(BaseHTTPRequestHandler):
+    def __getattr__(self, name):
+        if name.startswith('do_'):
+            return self.reply
+        raise AttributeError(name)
+
+    def capture(self, address, port, target):
+        lengths = self.headers.get_all('Content-Length', [])
+        if (self.command == 'CONNECT' or self.headers.get('Upgrade') or self.headers.get('Transfer-Encoding')
+                or len(lengths) > 1 or (lengths and (not lengths[0].isascii() or not lengths[0].isdecimal()
+                                                    or len(lengths[0]) > 5 or int(lengths[0]) > 65536))):
+            raise ValueError('Expected a bounded HTTP request with Content-Length')
+        length = int(lengths[0]) if lengths else 0
+        body = self.rfile.read(length)
+        if len(body) != length:
+            raise ValueError('Incomplete HTTP request')
+        upstream = HTTPConnection(address, port, timeout=5)
+        try:
+            upstream.putrequest(self.command, target, skip_host=True, skip_accept_encoding=True)
+            for key, value in outgoing_headers(list(self.headers.items())):
+                upstream.putheader(key, value)
+            if lengths:
+                upstream.putheader('Content-Length', str(length))
+            upstream.putheader('Connection', 'close')
+            upstream.endheaders(body)
+            with upstream.getresponse() as reply:
+                body = reply.read(65537)
+                headers = [(key, ' '.join(value.splitlines())) for key, value in outgoing_headers(reply.getheaders())]
+                if (not 200 <= reply.status <= 599 or len(body) > 65536
+                        or sum(len(key) + len(value) + 4 for key, value in headers) > 8100):
+                    raise ValueError('Upstream response cannot be captured')
+                return [reply.status, headers, base64.b64encode(body).decode('ascii')]
+        finally:
+            upstream.close()
+
+    def reply(self):
+        address, port, rules, bridge = self.server
+        hosts = self.headers.get_all('Host', [])
+        host = ''
+        if len(hosts) == 1:
+            host = hosts[0].lower().removesuffix(f':{port}').removesuffix('.').strip('[]')
+            if ':' in host:
+                try:
+                    host = str(ip_address(host))
+                except ValueError:
+                    host = ''
+        target = self.requestline.split()[1]
+        static = False
+        status, headers, body = 404, (), b''
+        for (name, path, method), response, rule in rules:
+            if name == host and path == target and (method is None or method == self.command):
+                if response is None:
+                    try:
+                        acquired, static = pause(bridge, rule, self.client_address, lambda: self.capture(address, port, target))
+                        if acquired is None:
+                            return
+                        status, headers, encoded = acquired
+                        body = base64.b64decode(encoded)
+                    except (OSError, ValueError, HTTPException):
+                        status = 502
+                else:
+                    status, headers, body = response
+                    static = True
+                break
+        self.send_response_only(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        if status not in (204, 304):
+            self.send_header('Content-Length', str(len(body)))
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        if self.command != 'HEAD' and body:
+            self.wfile.write(body)
+        if static:
+            static_event(rule, self.client_address, address, 6, port, host)
+
+    def log_message(self, *args):
+        pass
+
+
+def stream_reply(client, peer, address, port, rules, bridge):
+    try:
+        with client:
+            client.settimeout(3)
+            if rules[0][0] is not None:
+                HttpRequest(client, peer, (address, port, rules, bridge))
+            else:
+                _, data, rule = rules[0]
+                static = data is not None
+                if data is None:
+                    encoded, static = pause(bridge, rule, peer, lambda: tcp_capture(client, address, port))
+                    if encoded is None:
+                        return
+                    data = base64.b64decode(encoded)
+                client.sendall(data)
+                if static:
+                    static_event(rule, peer, address, 6, port)
+                client.shutdown(socket.SHUT_WR)
+                client.settimeout(.25)
+                client.recv(4096)
+    except (OSError, ValueError):
+        pass
+    finally:
+        SLOTS.release()
+
+
+def datagram_reply(listener, peer, address, port, request, rule, bridge):
+    try:
+        data, static = pause(bridge, rule, peer, lambda: udp_capture(address, port, request))
+        if data is not None:
+            listener.sendto(base64.b64decode(data), peer)
+            if static:
+                static_event(rule, peer, address, 17, port)
+    except (OSError, ValueError):
+        pass
+    finally:
+        SLOTS.release()
+
+
+def socket_event(listener, address, protocol, port, rules, bridge):
+    if protocol == 17:
+        request, peer = listener.recvfrom(65535)
+        if ip_address(peer[0]).is_unspecified or ip_address(peer[0]).is_multicast:
+            return
+        _, data, rule = rules[0]
+        if data is not None:
+            listener.sendto(data, peer)
+            static_event(rule, peer, address, 17, port)
+            return
+        if not SLOTS.acquire(False):
+            return
+        client = None
+        work = Thread(target=datagram_reply, args=(listener, peer, address, port, request, rule, bridge))
+    else:
+        client, peer = listener.accept()
+        if not SLOTS.acquire(False):
+            client.close()
+            return
+        work = Thread(target=stream_reply, args=(client, peer, address, port, rules, bridge))
+    try:
+        work.start()
+    except RuntimeError:
+        if client is not None:
+            client.close()
+        SLOTS.release()
+        raise
+
+
+def checksum(packet):
+    if len(packet) % 2:
+        packet += b'\0'
+    result = sum(struct.unpack(f'!{len(packet) // 2}H', packet))
+    while result >> 16:
+        result = (result & 0xffff) + (result >> 16)
+    return (~result & 0xffff).to_bytes(2, 'big')
+
+
+def raw_event(listener, rules):
+    packet, link = listener.recvfrom(65535)
+    if link[2] not in (socket.PACKET_HOST, *GROUP_TYPES) or not packet:
+        return
+    version = packet[0] >> 4
+    if version == 4 and link[1] == ETHERTYPE[4] and len(packet) >= 20:
+        offset = (packet[0] & 15) * 4
+        end = int.from_bytes(packet[2:4], 'big')
+        if offset < 20 or end < offset or end > len(packet) or int.from_bytes(packet[6:8], 'big') & 0x3fff:
+            return
+        protocol, source, target = packet[9], packet[12:16], packet[16:20]
+    elif version == 6 and link[1] == ETHERTYPE[6] and len(packet) >= 40:
+        offset = 40
+        end = offset + int.from_bytes(packet[4:6], 'big')
+        if end > len(packet):
+            return
+        protocol, source, target = packet[6], packet[8:24], packet[24:40]
+    else:
+        return
+    peer = ip_address(source)
+    if peer.is_unspecified or peer.is_multicast or peer.is_loopback or int(peer) == 0xffffffff:
+        return
+    port = int.from_bytes(packet[offset + 2:offset + 4], 'big') if end >= offset + 4 else None
+    reply = next((entry for match, entry in rules.get((target, protocol), ()) if match is None or match == port), None)
+    if reply is None:
+        return
+    _, body, name = reply
+    address = ip_address(target)
+    if link[2] in GROUP_TYPES:
+        target = ip_address(GATEWAYS[version]).packed
+    if protocol == 17:
+        if end < offset + 8:
+            return
+        source_port = int.from_bytes(packet[offset:offset + 2], 'big')
+        length = len(body) + 8
+        body = struct.pack('!4H', port, source_port, length, 0) + body
+        pseudo = struct.pack('!I3xB', length, protocol) if version == 6 else struct.pack('!BBH', 0, protocol, length)
+        udp_checksum = checksum(target + source + pseudo + body)
+        body = body[:6] + (b'\xff\xff' if udp_checksum == b'\0\0' else udp_checksum) + body[8:]
+    if (version, protocol) in ((4, 1), (6, 58)) and len(body) >= 4:
+        body = body[:2] + b'\0\0' + body[4:]
+        prefix = target + source + struct.pack('!I3xB', len(body), protocol) if version == 6 else b''
+        body = body[:2] + checksum(prefix + body) + body[4:]
+    if version == 4:
+        header = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(body), 0, 0x4000, 64, protocol, 0, target, source)
+        header = header[:10] + checksum(header) + header[12:]
+    else:
+        header = struct.pack('!IHBB16s16s', 6 << 28, len(body), protocol, 64, target, source)
+    listener.sendto(header + body, (LINK, ETHERTYPE[version], 0, 0, link[4]))
+    static_event(name, (peer, int.from_bytes(packet[offset:offset+2], 'big')), address, protocol, port or 0)
+
+
+def open_listeners(rules, selector, bridge):
+    # Each mapped endpoint gets a separate socket. The kernel supplies transport
+    # framing and reverse NAT, so the response layer has no address rewriting.
+    ipv6 = any(address.version == 6 for address, _, _ in rules)
+    if ipv6:
+        Path(f'/proc/sys/net/ipv6/conf/{LINK}/disable_ipv6').write_text('0\n')
+        subprocess.run(['ip', '-6', 'addr', 'replace', GATEWAYS[6] + '/64', 'dev', LINK, 'nodad'], check=True)
+    nft = ['add chain ip router respond { type nat hook prerouting priority -89; }',
+           'flush chain ip router respond', 'flush chain ip router respond_input']
+    if ipv6:
+        nft.extend((
+            'add table ip6 respond',
+            'add chain ip6 respond redirect { type nat hook prerouting priority -89; }',
+            'add chain ip6 respond input { type filter hook input priority filter; policy drop; }',
+            'add rule ip6 respond input ct state established,related accept',
+            f'add rule ip6 respond input iifname "{LINK}" ip6 hoplimit 255 icmpv6 type '
+            '{ nd-neighbor-solicit, nd-neighbor-advert } accept',
+        ))
+    raw = {}
+    for (address, protocol, port), replies in rules.items():
+        version = address.version
+        family = 'ip' if version == 4 else 'ip6'
+        group = address.is_multicast or str(address) in ('10.73.0.255', '255.255.255.255')
+        if protocol not in TRANSPORTS or group:
+            if not raw:
+                nft.extend(('add table netdev respond',
+                            f'add chain netdev respond raw {{ type filter hook ingress device "{LINK}" priority 10; }}'))
+            raw.setdefault((address.packed, protocol), []).append((port, replies[0]))
+            field = 'protocol' if version == 4 else 'nexthdr'
+            port_match = f' @th,16,16 {port}' if port is not None else ''
+            nft.append(f'add rule netdev respond raw {family} daddr {address} {family} {field} {protocol}{port_match} drop')
+            continue
+        transport = TRANSPORTS[protocol]
+        gateway = GATEWAYS[version]
+        addr_family = socket.AF_INET if version == 4 else socket.AF_INET6
+        kind = socket.SOCK_STREAM if protocol == 6 else socket.SOCK_DGRAM
+        listener = socket.socket(addr_family, kind)
+        listener.bind((gateway, 0))
+        internal = listener.getsockname()[1]
+        if protocol == 6:
+            listener.listen(32)
+        selector.register(listener, selectors.EVENT_READ, (socket_event, str(address), protocol, port, replies, bridge))
+        chain = 'router respond' if version == 4 else 'respond redirect'
+        input_chain = 'router respond_input' if version == 4 else 'respond input'
+        translated = f'{gateway}:{internal}' if version == 4 else f'[{gateway}]:{internal}'
+        nft.extend((
+            f'add rule {family} {chain} iifname "{LINK}" {family} daddr {address} {transport} dport {port} dnat to {translated}',
+            f'insert rule {family} {input_chain} iifname "{LINK}" {family} daddr {gateway} {transport} dport {internal} '
+            f'ct status dnat ct original {family} daddr {address} ct original proto-dst {port} accept',
+        ))
+    if raw:
+        packet = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(3))
+        packet.bind((LINK, 3))
+        selector.register(packet, selectors.EVENT_READ, (raw_event, raw))
+    path = Path('/run/nft/respond.nft')
+    path.parent.mkdir(exist_ok=True)
+    previous = path.read_text() if path.exists() else ''
+    remove = [f'delete table {family} respond' for family in ('ip6', 'netdev')
+              if f'add table {family} respond' in previous]
+    candidate = path.with_suffix('.new')
+    candidate.write_text('\n'.join(nft) + '\n', encoding='ascii')
+    subprocess.run(['nft', '-f', '-'], input='\n'.join(remove + nft) + '\n', text=True, check=True)
+    candidate.replace(path)
+    if not ipv6 and 'add table ip6 respond' in previous:
+        Path(f'/proc/sys/net/ipv6/conf/{LINK}/disable_ipv6').write_text('1\n')
+
+
+def exit_worker(*_):
+    raise SystemExit
+
+
+def main():
+    directory = Path('/run/respond')
+    rules = {}
+    incoming = (directory / 'incoming').read_bytes()
+    bootstrap, *lines = base64.b64decode(incoming).splitlines() or [b'null']
+    bridge = json.loads(bootstrap)
+    for line in lines:
+        address, protocol, port, http, data, name = json.loads(line)
+        if data is None:
+            reply = None
+        elif http is None:
+            reply = base64.b64decode(data)
+        else:
+            status, headers, body = data
+            reply = (status, headers, base64.b64decode(body))
+        rules.setdefault((ip_address(address), protocol, port), []).append((http, reply, name))
+    with selectors.DefaultSelector() as selector:
+        open_listeners(rules, selector, bridge)
+        pidfile = directory / 'pid'
+        if pidfile.exists():
+            try:
+                os.kill(int(pidfile.read_text()), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            pidfile.unlink()
+        if not rules:
+            return
+        pid = os.fork()
+        if pid:
+            pidfile.write_text(str(pid))
+            return
+        # Stop accepting on replacement, but let already held exchanges finish.
+        signal.signal(signal.SIGTERM, exit_worker)
+        os.setgroups([])
+        os.setgid(65534)
+        os.setuid(65534)
+        while True:
+            for key, _ in selector.select():
+                receive, *args = key.data
+                try:
+                    receive(key.fileobj, *args)
+                except OSError:
+                    pass
+
+
+main()

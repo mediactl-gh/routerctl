@@ -1,0 +1,50 @@
+#!/bin/sh
+set -eu
+cd /run/network
+if test "$1" = apply; then
+    {
+        echo 'add chain ip router managed { type filter hook forward priority -5; policy accept; }'
+        echo 'flush chain ip router managed'
+        echo 'add chain ip router redirects { type nat hook prerouting priority -90; }'
+        echo 'flush chain ip router redirects'
+        echo 'add chain ip router redirected_input'
+        echo 'flush chain ip router redirected_input'
+        sed -n 's/^firewall //p' incoming
+    } >firewall.new
+    nft -f firewall.new
+    mv firewall.new firewall
+    exit
+fi
+{
+    if test "$1" = reload; then
+        cat /etc/router.nft
+        echo "add chain ip router respond_input"
+        if test -f nat; then cat nat; fi
+        if test -f firewall; then cat firewall; fi
+        if test -f /run/policy/active; then cat /run/policy/base "/run/policy/$(cat /run/policy/active)/rules"; fi
+        for rules in /run/nft/*.nft; do
+            if test -f "$rules"; then cat "$rules"; fi
+        done
+    fi
+    cat <<'EOF'
+add chain ip router portmap_accept
+insert rule ip router forward jump portmap_accept
+add chain ip router respond_input
+insert rule ip router input jump respond_input
+add chain ip router redirected_input
+insert rule ip router forward iifname "lan0" oifname "eth0" ct status dnat ct original proto-dst { 8080, 8443, 443 } ip daddr 10.0.2.2 tcp dport 10240-65535 accept
+insert rule ip router input iifname "lan0" ct status dnat ip daddr 10.73.0.1 jump redirected_input
+add chain ip router account { type filter hook postrouting priority 110; }
+add rule ip router account ct status snat meta mark set meta mark | 0x80000000
+table netdev forwarded {
+ chain up {
+  type filter hook egress device "eth0" priority 10;
+  meta mark & 0x80000000 != 0 counter meta mark set meta mark & 0x7fffffff
+ }
+ chain down {
+  type filter hook egress device "lan0" priority 10;
+  meta mark & 0x80000000 != 0 counter meta mark set meta mark & 0x7fffffff
+ }
+}
+EOF
+} | nft -f -

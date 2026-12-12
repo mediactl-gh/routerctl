@@ -1,0 +1,42 @@
+flush ruleset
+table ip router {
+ set held {
+  type ipv4_addr
+  flags timeout
+  timeout 30s
+ }
+ chain input {
+  type filter hook input priority filter; policy drop;
+  iifname "lo" accept
+  ct state established,related accept
+  iifname "lan0" udp sport 68 udp dport 67 accept
+  iifname "lan0" udp dport 53 accept
+  iifname "lan0" tcp dport 53 accept
+  iifname "lan0" icmp type echo-request accept
+  limit rate 10/second log prefix "DENY input "
+  counter drop
+ }
+ chain forward {
+  type filter hook forward priority filter; policy drop;
+  ct state invalid drop
+  iifname "eth0" oifname "lan0" ip daddr @held limit rate 3/second log prefix "HOLD "
+  iifname "eth0" oifname "lan0" ip daddr @held counter drop
+  iifname "eth0" oifname "lan0" ct state established,related jump downstream
+  iifname "lan0" ip saddr 10.73.0.0/24 oifname "eth0" jump internet
+  limit rate 10/second log prefix "DENY forward "
+  counter drop
+ }
+ chain downstream {
+  ct direction reply ct mark 0 log prefix "REPLY " ct mark set 1
+  counter accept
+ }
+ chain internet {
+  ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 } return
+  ct state new log prefix "FLOW "
+  counter accept
+ }
+ chain post {
+  type nat hook postrouting priority srcnat; policy accept;
+  oifname "eth0" ip saddr 10.73.0.0/24 counter masquerade
+ }
+}

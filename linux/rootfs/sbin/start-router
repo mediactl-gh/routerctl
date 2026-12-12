@@ -1,0 +1,49 @@
+#!/bin/sh
+set -eu
+wan() {
+ ip link set eth0 up
+ ip addr add 10.0.2.15/24 dev eth0
+ ip route add default via 10.0.2.2
+}
+lan() {
+ # Identify the WAN by MAC when multiple virtio devices probe in reverse order.
+ for nic in eth0 eth1; do
+  if test "$(cat /sys/class/net/$nic/address)" != 52:54:00:12:34:56; then
+   ip link set "$nic" name lan0
+  fi
+ done
+ if test -e /sys/class/net/eth1; then ip link set eth1 name eth0; fi
+ ip addr add 10.73.0.1/24 dev lan0
+ ip link set lan0 up
+}
+echo 1 >/proc/sys/net/ipv6/conf/all/disable_ipv6
+echo 1 >/proc/sys/net/ipv6/conf/default/disable_ipv6
+ip link set lo up
+nft -f /etc/router.nft
+echo 1 >/proc/sys/net/netfilter/nf_conntrack_acct
+lan
+wan
+mkdir /run/network
+chmod 755 /run/network
+touch /run/network/dns /run/network/dhcp
+chmod 644 /run/network/dns /run/network/dhcp
+# Move the editable defaults into files dnsmasq rereads on SIGHUP.
+cd /run/network
+sed -n '/^server=[0-9]/p' /etc/dns.conf >servers.base
+sed -i '/^server=[0-9]/d' /etc/dns.conf
+echo servers-file=/run/network/servers >>/etc/dns.conf
+sed -n 's/^dhcp-option=//p' /etc/dhcp.conf >options.base
+sed -i '/^dhcp-option=/d' /etc/dhcp.conf
+echo dhcp-optsfile=/run/network/options >>/etc/dhcp.conf
+cp servers.base servers
+cp options.base options
+chmod 644 servers options
+if grep -qw configured /proc/cmdline; then network boot; fi
+firewall accounting
+if grep -qw profiles /proc/cmdline; then policy apply; fi
+if grep -qw respond /proc/cmdline; then
+ router respond reload
+fi
+echo 1 >/proc/sys/net/ipv4/ip_forward
+router dns start
+router status

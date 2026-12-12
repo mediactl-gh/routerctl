@@ -1,0 +1,42 @@
+#!/bin/sh
+# A complete sample on tmpfs. The virtio channel is optional on native targets.
+set -eu
+umask 077
+mkdir -p /run/router
+cd /run/router
+sample(){
+ read -r uptime rest </proc/uptime
+ echo "BEGIN $uptime"
+ echo "WAN $(cat /sys/class/net/eth0/operstate) $(cat /proc/sys/net/ipv4/ip_forward)"
+ if test -s /run/dnsmasq.pid && kill -0 "$(cat /run/dnsmasq.pid)" 2>/dev/null; then echo "DNS up"; else echo "DNS down"; fi
+ echo "WAN_ADDR $(ip -br addr show dev eth0)"
+ echo "LAN_ADDR $(ip -br addr show dev lan0)"
+ echo LEASES
+ if test -e /run/leases; then cat /run/leases; fi
+ echo NEIGHBORS
+ ip neigh show dev lan0
+ echo ROUTES
+ ip -4 route show
+ echo RESERVATIONS
+ cat /run/network/dhcp
+ echo RECORDS
+ cat /run/network/dns
+ echo SERVERS
+ cat /run/network/servers
+ echo OPTIONS
+ cat /run/network/options
+ echo RULES
+ nft list table ip router
+ nft list table netdev forwarded
+ echo FLOWS
+ flows 2>/dev/null || echo INCOMPLETE
+ echo END
+}
+while true; do
+ sample >current.tmp
+ mv current.tmp current
+ cat current >&3
+ delay=2
+ if test -s /run/sample-seconds; then read -r delay </run/sample-seconds; fi
+ sleep "$delay"
+done

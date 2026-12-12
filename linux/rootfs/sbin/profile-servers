@@ -1,0 +1,10 @@
+#!/bin/sh
+# dnsmasq rereads one servers-file per listener as nobody on SIGHUP.
+set -eu
+file=/run/network/profile-$1
+{
+    if test "$2" = direct; then cat /run/network/servers; fi
+    cat "$3"
+} >"$file.new"
+chmod 644 "$file.new"
+mv "$file.new" "$file"

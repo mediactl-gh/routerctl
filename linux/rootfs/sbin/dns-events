@@ -1,0 +1,12 @@
+#!/bin/sh
+while read -r line; do
+    case "$1:$line" in
+        policy:*" config "*" is NXDOMAIN") echo "@policy-dns $line";;
+        policy:*" reply "*" is NXDOMAIN") echo "@activity ${2:+check=$2 }$line";;
+        *"dnsmasq-dhcp"*|*"query["*|*"reply "*|*"cached "*|*"forwarded "*|*"DHCP"*|*"config "*|*" /run/network/dns "*)
+            echo "@activity $line";;
+        *)
+            if test "$1" = main; then logger -t dns "$line"; fi
+            echo "@system $line";;
+    esac
+done
